@@ -35,10 +35,10 @@ Requires Python 3 (standard library only) and, for the sidebar, `tmux`.
 ## Usage
 
 ```bash
-cctree                      # tree for sessions whose cwd == $PWD (branched only)
-cctree --all                # every project dir that has branches
+cctree                      # tree for every session whose cwd == $PWD
+cctree --all                # every project dir
 cctree --path <dir>         # trees for a specific working dir
-cctree --all-sessions       # include sessions that never branched
+cctree --branched-only      # hide roots that never branched and are not running
 cctree --highlight <sid>    # render once with a session id marked (prefix match ok)
 cctree --watch              # tmux-aware sidebar loop (see below)
 cctree --version

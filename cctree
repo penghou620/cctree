@@ -6,7 +6,7 @@ Usage:
   cctree                      # trees for sessions whose cwd matches $PWD
   cctree --all                # trees across every project dir
   cctree --path <dir>         # trees for a specific working dir
-  cctree --all-sessions       # include unbranched (leaf-only) sessions too
+  cctree --branched-only      # hide unbranched roots that are not running
   cctree --watch              # tmux-aware sidebar: follow the active pane
   cctree --highlight <sid>    # render once, bold the given sessionId
 
@@ -1102,7 +1102,7 @@ def render(sessions, roots, include_unbranched, active_sid=None,
     for i, r in enumerate(shown):
         walk(r, "", i == len(shown) - 1)
     if not shown:
-        print(color("(no branched sessions here — try --all-sessions or --all)", "dim"))
+        print(color("(no sessions to show here — try --all)", "dim"))
 
 
 def render_for_scope(sessions, path_filter, include_unbranched, all_projects,
@@ -1133,7 +1133,7 @@ def render_for_scope(sessions, path_filter, include_unbranched, all_projects,
                    filter_query=filter_query)
             rendered_any = True
         if not rendered_any:
-            print(color("(no branched sessions anywhere)", "dim"))
+            print(color("(no sessions to show anywhere)", "dim"))
         return
 
     target = os.path.abspath(path_filter)
@@ -1632,10 +1632,16 @@ def main():
     ap.add_argument("--all", action="store_true", help="show every project dir")
     ap.add_argument("--path", help="filter by cwd (default: $PWD)")
     ap.add_argument(
-        "--all-sessions",
-        action="store_true",
-        help="include sessions that never branched",
+        "--branched-only",
+        dest="all_sessions",
+        action="store_false",
+        help="hide root sessions that never branched and are not running",
     )
+    # Showing every session is the default now; the flag stays so old
+    # scripts and aliases that pass it keep working.
+    ap.add_argument("--all-sessions", dest="all_sessions",
+                    action="store_true", help=argparse.SUPPRESS)
+    ap.set_defaults(all_sessions=True)
     ap.add_argument(
         "--watch",
         action="store_true",
