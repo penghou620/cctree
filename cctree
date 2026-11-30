@@ -846,6 +846,47 @@ def _term_width():
         return 80
 
 
+def _term_height():
+    try:
+        import shutil
+        return shutil.get_terminal_size((80, 24)).lines
+    except Exception:
+        return 24
+
+
+def _fit_viewport(lines, header_n, scroll_top):
+    """Clip a frame to the terminal height so the cursor row stays on screen.
+
+    lines[:header_n] are pinned; the rest scroll. The cursor row is the one
+    holding the "▶" marker. Returns (clipped_lines, new_scroll_top)."""
+    import re
+    ansi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+    cols = max(1, _term_width())
+    # Header lines may wrap on a narrow sidebar; count their screen rows.
+    header = lines[:header_n]
+    header_rows = sum(
+        max(1, -(-len(ansi.sub("", ln)) // cols)) for ln in header
+    )
+    body = lines[header_n:]
+    room = _term_height() - header_rows
+    if len(body) <= room or room < 3:
+        return lines, 0
+    sel = next((i for i, ln in enumerate(body) if "▶" in ln), 0)
+    # Keep one row of context above/below the cursor while scrolling.
+    if sel < scroll_top + 1:
+        scroll_top = sel - 1
+    elif sel > scroll_top + room - 2:
+        scroll_top = sel - room + 2
+    scroll_top = max(0, min(scroll_top, len(body) - room))
+    shown = body[scroll_top:scroll_top + room]
+    if scroll_top > 0:
+        shown[0] = color(f"  ↑ {scroll_top} more", "dim")
+    below = len(body) - scroll_top - room
+    if below > 0:
+        shown[-1] = color(f"  ↓ {below} more", "dim")
+    return header + shown, scroll_top
+
+
 def _truncate(text, width):
     """Truncate plain text to visual width; add … if trimmed."""
     if width < 1:
@@ -1190,11 +1231,35 @@ def _read_key():
     or the literal character otherwise. Handles multi-byte ESC sequences for
     arrow keys."""
     import select
-    ch = sys.stdin.read(1)
+    # Read the fd directly. sys.stdin.read(1) pulls every pending byte into
+    # Python's buffer, so select() then reports the fd empty and keys typed
+    # during a slow refresh sit unhandled until the next keypress.
+    fd = sys.stdin.fileno()
+    b = os.read(fd, 1)
+    if not b:
+        return ""
+    if b[0] >= 0xC0:  # UTF-8 lead byte: read the continuation bytes too
+        n = 1 if b[0] < 0xE0 else 2 if b[0] < 0xF0 else 3
+        b += os.read(fd, n)
+    ch = b.decode("utf-8", errors="replace")
     if ch == "\x1b":
-        r, _, _ = select.select([sys.stdin], [], [], 0.01)
+        r, _, _ = select.select([fd], [], [], 0.01)
         if r:
-            seq = sys.stdin.read(2)
+            seq = os.read(fd, 2).decode("utf-8", errors="replace")
+            if seq == "[<":
+                # SGR mouse report: ESC [ < button ; col ; row (M|m)
+                body = b""
+                while not body.endswith((b"M", b"m")) and len(body) < 32:
+                    r, _, _ = select.select([fd], [], [], 0.05)
+                    if not r:
+                        break
+                    body += os.read(fd, 1)
+                try:
+                    button = int(body.split(b";", 1)[0])
+                except ValueError:
+                    return "MOUSE"
+                # Bits 2-4 are modifiers; 64/65 are wheel up/down.
+                return {64: "WHEEL_UP", 65: "WHEEL_DOWN"}.get(button & ~0x1C, "MOUSE")
             return {"[A": "UP", "[B": "DOWN", "[C": "RIGHT", "[D": "LEFT"}.get(seq, "ESC")
         return "ESC"
     if ch == "\t":
@@ -1273,6 +1338,15 @@ def watch_loop(args):
     # `?` toggles a full keybindings overlay so the inline legend can stay
     # tight on a 47-col sidebar.
     help_visible = False
+    # First tree row shown when the tree is taller than the terminal. The
+    # header stays pinned; only the tree rows scroll to keep the cursor visible.
+    scroll_top = 0
+
+    if interactive:
+        # Ask for SGR mouse reports so the wheel moves the selection. In tmux
+        # this also makes the wheel go to cctree instead of copy-mode.
+        sys.stdout.write("\x1b[?1000h\x1b[?1006h")
+        sys.stdout.flush()
 
     if use_alt:
         # Enter alt screen + hide cursor so the sidebar doesn't pollute scrollback
@@ -1324,7 +1398,7 @@ def watch_loop(args):
             auto_collapsed_done = True
 
     def render_frame():
-        nonlocal visible, selected_sid
+        nonlocal visible, selected_sid, scroll_top
 
         if selected_sid is None and active_sid:
             selected_sid = active_sid
@@ -1369,6 +1443,7 @@ def watch_loop(args):
                     + color("   (Esc: clear)", "dim")
                 )
             print()
+            header_n = buf.getvalue().count("\n")
             if help_visible:
                 # Overlay replaces the tree until any key is pressed. Keeping
                 # the tree out makes wide bindings readable on narrow sidebars.
@@ -1398,7 +1473,8 @@ def watch_loop(args):
         # its newline; finally clear any leftover rows below. Single write
         # keeps the frame visually atomic → no flicker.
         lines = buf.getvalue().rstrip("\n").split("\n")
-        frame = "\x1b[H" + "\n".join(line + "\x1b[K" for line in lines) + "\x1b[J"
+        lines, scroll_top = _fit_viewport(lines, header_n, scroll_top)
+        frame ="\x1b[H" + "\n".join(line + "\x1b[K" for line in lines) + "\x1b[J"
         sys.stdout.write(frame)
         sys.stdout.flush()
 
@@ -1526,10 +1602,10 @@ def watch_loop(args):
             idx = visible.index(selected_sid) if selected_sid in visible else 0
         except ValueError:
             idx = 0
-        if key in ("j", "DOWN"):
+        if key in ("j", "DOWN", "WHEEL_DOWN"):
             selected_sid = visible[min(idx + 1, len(visible) - 1)]
             return True
-        if key in ("k", "UP"):
+        if key in ("k", "UP", "WHEEL_UP"):
             selected_sid = visible[max(idx - 1, 0)]
             return True
         if key == "g":
@@ -1615,6 +1691,9 @@ def watch_loop(args):
         pass
     finally:
         fs_watcher.close()
+        if interactive:
+            sys.stdout.write("\x1b[?1006l\x1b[?1000l")
+            sys.stdout.flush()
         if use_alt:
             sys.stdout.write("\x1b[?25h\x1b[?1049l")
             sys.stdout.flush()
