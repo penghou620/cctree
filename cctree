@@ -62,6 +62,11 @@ def _set_show_date(v):
 # Tab to expand any of them.
 AUTO_COLLAPSE_OLDER_THAN_SECONDS = 24 * 3600
 
+# In --watch mode, whole trees whose newest session is older than this are
+# hidden until the user presses `a`. The header shows "N of M sessions" so the
+# user knows some are hidden.
+RECENT_DAYS = 7
+
 
 def extract_text(content):
     if isinstance(content, str):
@@ -904,6 +909,10 @@ _HELP_BINDINGS = [
     ("j / ↓",   "move selection down"),
     ("k / ↑",   "move selection up"),
     ("g / G",   "first / last visible row"),
+    ("^d / ^u", "half page down / up"),
+    ("J / K",   "next / previous top-level tree"),
+    ("n / N",   "next / previous live session"),
+    ("a",       f"show all / only last {RECENT_DAYS}d"),
     ("Tab",     "collapse / expand node"),
     ("↵",       "swap focused pane to selected"),
     ("/",       "filter (Esc to clear)"),
@@ -1191,11 +1200,12 @@ def render_for_scope(sessions, path_filter, include_unbranched, all_projects,
            filter_query=filter_query)
 
 
-def _auto_collapse_old_root_sids(sessions, active_sid,
+def _auto_collapse_old_root_sids(sessions, active_sid, live_sids=frozenset(),
                                  age_seconds=AUTO_COLLAPSE_OLDER_THAN_SECONDS):
     """Return sids of top-level roots whose entire subtree is idle for longer
-    than age_seconds. Any tree that contains active_sid is kept expanded so
-    the user's current work is never hidden."""
+    than age_seconds. Any tree that contains active_sid or a live session is
+    kept expanded so the user's current work is never hidden (and `n` can
+    reach every live session)."""
     if not sessions:
         return set()
     children = collections.defaultdict(list)
@@ -1208,7 +1218,7 @@ def _auto_collapse_old_root_sids(sessions, active_sid,
     threshold = time.time() - age_seconds
 
     def contains_active(sid):
-        if active_sid and sid == active_sid:
+        if (active_sid and sid == active_sid) or sid in live_sids:
             return True
         return any(contains_active(k) for k in children.get(sid, []))
 
@@ -1222,6 +1232,28 @@ def _auto_collapse_old_root_sids(sessions, active_sid,
         r for r in roots
         if subtree_max_mtime(r) < threshold and not contains_active(r)
     }
+
+
+def _recent_subset(sessions, keep_sids, days=RECENT_DAYS):
+    """Return the sessions of every tree that has a session touched in the
+    last `days` days or a sid in keep_sids. Trees stay whole, so the shape
+    of a recent tree never changes."""
+    children = collections.defaultdict(list)
+    for s in sessions.values():
+        children[s["parent"]].append(s["sid"])
+    threshold = time.time() - days * 86400
+    out = {}
+    for s in sessions.values():
+        if s["parent"] is not None and s["parent"] in sessions:
+            continue
+        tree, stack = [], [s["sid"]]
+        while stack:
+            sid = stack.pop()
+            tree.append(sid)
+            stack.extend(children.get(sid, []))
+        if any(sessions[t]["mtime"] >= threshold or t in keep_sids for t in tree):
+            out.update((t, sessions[t]) for t in tree)
+    return out
 
 
 def _read_key():
@@ -1341,6 +1373,8 @@ def watch_loop(args):
     # First tree row shown when the tree is taller than the terminal. The
     # header stays pinned; only the tree rows scroll to keep the cursor visible.
     scroll_top = 0
+    # `a` toggles this. False hides trees idle for more than RECENT_DAYS.
+    show_old = False
 
     if interactive:
         # Ask for SGR mouse reports so the wheel moves the selection. In tmux
@@ -1393,7 +1427,7 @@ def watch_loop(args):
         # this point persist (we don't re-seed on subsequent reloads).
         if interactive and not auto_collapsed_done and sessions_cache:
             collapsed_sids.update(
-                _auto_collapse_old_root_sids(sessions_cache, active_sid)
+                _auto_collapse_old_root_sids(sessions_cache, active_sid, live_sids)
             )
             auto_collapsed_done = True
 
@@ -1442,6 +1476,24 @@ def watch_loop(args):
                     color(f"filter: /{filter_query}", "yellow")
                     + color("   (Esc: clear)", "dim")
                 )
+            # Age cutoff: count sessions in the current scope so the header
+            # can say how many are hidden.
+            if args.all:
+                scope = sessions_cache
+            else:
+                tcwd = os.path.abspath(target)
+                scope = {k: v for k, v in sessions_cache.items() if v["cwd"] == tcwd}
+            keep = (live_sids | {active_sid}) if active_sid else live_sids
+            recent_only = _recent_subset(scope, keep)
+            recent = scope if show_old else recent_only
+            n_old = len(scope) - len(recent_only)
+            if n_old:
+                if show_old:
+                    msg = f"all {len(scope)} sessions · a: last {RECENT_DAYS}d only"
+                else:
+                    msg = (f"{len(recent)} of {len(scope)} sessions (last {RECENT_DAYS}d)"
+                           f" · a: show all")
+                print(color(msg, "dim"))
             print()
             header_n = buf.getvalue().count("\n")
             if help_visible:
@@ -1450,9 +1502,12 @@ def watch_loop(args):
                 _render_help_overlay()
                 # `visible` is intentionally left empty — j/k navigation is
                 # disabled until the overlay closes, which is what we want.
+            elif scope and not recent:
+                print(color(f"(no sessions in the last {RECENT_DAYS} days"
+                            " — a: show all)", "dim"))
             else:
                 render_for_scope(
-                    sessions_cache,
+                    recent,
                     path_filter=target,
                     include_unbranched=args.all_sessions,
                     all_projects=args.all,
@@ -1492,7 +1547,7 @@ def watch_loop(args):
         nonlocal selected_sid, collapsed_sids, swap_status
         nonlocal filter_query, filter_mode
         nonlocal rename_mode, rename_value
-        nonlocal help_visible
+        nonlocal help_visible, show_old
 
         # Help overlay swallows the next keypress: any key dismisses it. We
         # don't fall through to the action — the user pressed a key to *close*
@@ -1596,6 +1651,9 @@ def watch_loop(args):
         if key in ("t", "T"):
             _set_show_date(not _show_date())
             return True
+        if key == "a":
+            show_old = not show_old
+            return True
         if not visible:
             return False
         try:
@@ -1613,6 +1671,38 @@ def watch_loop(args):
             return True
         if key == "G":
             selected_sid = visible[-1]
+            return True
+        if key in ("\x04", "\x15"):  # Ctrl-d / Ctrl-u: half a page
+            step = max(1, _term_height() // 2)
+            if key == "\x15":
+                step = -step
+            selected_sid = visible[max(0, min(idx + step, len(visible) - 1))]
+            return True
+        if key in ("J", "K"):
+            # Next / previous top-level tree. A row is a root when its parent
+            # is not shown in the same project group.
+            def is_root(sid):
+                s = sessions_cache.get(sid) or {}
+                p = sessions_cache.get(s.get("parent"))
+                return p is None or p["cwd"] != s.get("cwd")
+            order = (range(idx + 1, len(visible)) if key == "J"
+                     else range(idx - 1, -1, -1))
+            hit = next((i for i in order if is_root(visible[i])), None)
+            if hit is None:
+                return False
+            selected_sid = visible[hit]
+            return True
+        if key in ("n", "N"):
+            # Next / previous live session on screen, wrapping around.
+            live_idx = [i for i, sid in enumerate(visible) if sid in live_sids]
+            if not live_idx:
+                swap_status = ("no live sessions on screen", time.time() + 2)
+                return True
+            if key == "n":
+                hit = next((i for i in live_idx if i > idx), live_idx[0])
+            else:
+                hit = next((i for i in reversed(live_idx) if i < idx), live_idx[-1])
+            selected_sid = visible[hit]
             return True
         if key == "TAB":
             if selected_sid in collapsed_sids:
